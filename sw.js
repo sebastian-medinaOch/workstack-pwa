@@ -1,8 +1,29 @@
-const CACHE_NAME = 'workstack-shell-1.6.4';
+const CACHE_NAME = 'workstack-shell-1.7.0';
 
 function isInScope(url) {
   const scope = new URL(self.registration.scope);
   return url.origin === scope.origin && url.pathname.startsWith(scope.pathname);
+}
+
+// Push data is untrusted. Only Workstack's known hash routes may be opened.
+function notificationDestination(value) {
+  const scope = new URL(self.registration.scope);
+  try {
+    const url = new URL(typeof value === 'string' ? value : '', scope);
+    if (
+      !isInScope(url) ||
+      url.pathname !== scope.pathname ||
+      !/^#\/(?:financial-settings|expenses|savings|loans|goals|notifications|processes|notification-center)(?:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.test(
+        url.hash,
+      )
+    ) {
+      throw new Error('Invalid notification destination');
+    }
+    url.search = '';
+    return url.toString();
+  } catch {
+    return new URL('#/notification-center', scope).toString();
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -14,6 +35,18 @@ self.addEventListener('install', (event) => {
           new URL('./', self.registration.scope).toString(),
           new URL('./manifest.webmanifest', self.registration.scope).toString(),
           new URL('./workstack-icon.svg', self.registration.scope).toString(),
+          new URL(
+            './workstack-icon-192.png',
+            self.registration.scope,
+          ).toString(),
+          new URL(
+            './workstack-icon-512.png',
+            self.registration.scope,
+          ).toString(),
+          new URL(
+            './workstack-icon-180.png',
+            self.registration.scope,
+          ).toString(),
         ]),
       ),
   );
@@ -42,71 +75,113 @@ self.addEventListener('push', (event) => {
   try {
     payload = event.data?.json() ?? {};
   } catch {
-    payload = { body: event.data?.text() ?? '' };
+    /* use safe defaults */
   }
-  const title = payload.title || 'Workstack';
+  const title =
+    typeof payload.title === 'string'
+      ? payload.title.slice(0, 160)
+      : 'Workstack';
   const options = {
-    body: payload.body || 'Tienes un recordatorio financiero.',
-    icon: new URL('./workstack-icon.svg', self.registration.scope).toString(),
+    body:
+      typeof payload.body === 'string'
+        ? payload.body.slice(0, 1000)
+        : 'Abre Workstack para consultar tus alertas.',
+    icon: new URL(
+      './workstack-icon-192.png',
+      self.registration.scope,
+    ).toString(),
     badge: new URL('./workstack-icon.svg', self.registration.scope).toString(),
-    data: { url: payload.url || self.registration.scope },
+    data: {
+      url: notificationDestination(payload.url),
+      notificationId: payload.notificationId,
+    },
   };
-  event.waitUntil(self.registration.showNotification(title, options));
+  if (typeof payload.notificationId === 'string')
+    options.tag = payload.notificationId;
+  event.waitUntil(
+    (async () => {
+      await self.registration.showNotification(title, options);
+      if (
+        Number.isSafeInteger(payload.unreadCount) &&
+        payload.unreadCount >= 0 &&
+        'setAppBadge' in self.navigator
+      ) {
+        try {
+          await self.navigator.setAppBadge(payload.unreadCount);
+        } catch {
+          /* optional platform feature */
+        }
+      }
+    })(),
+  );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const destination = event.notification.data?.url || self.registration.scope;
+  const destination = new URL(
+    notificationDestination(event.notification.data?.url),
+  );
+  const id = event.notification.data?.notificationId;
+  if (typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id))
+    destination.searchParams.set('notification', id);
   event.waitUntil(
-    self.clients
-      .matchAll({ type: 'window', includeUncontrolled: true })
-      .then((clients) => {
-        const existing = clients.find((client) => 'focus' in client);
-        if (existing) {
-          existing.navigate(destination);
-          return existing.focus();
+    (async () => {
+      const clients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      const existing = clients.find((client) => {
+        try {
+          return isInScope(new URL(client.url)) && 'focus' in client;
+        } catch {
+          return false;
         }
-        return self.clients.openWindow(destination);
-      }),
+      });
+      if (existing) {
+        const navigated = await existing.navigate(destination.toString());
+        if (navigated) return navigated.focus();
+      }
+      return self.clients.openWindow(destination.toString());
+    })(),
   );
 });
 
 self.addEventListener('fetch', (event) => {
   const request = event.request;
-  if (request.method !== 'GET' || !isInScope(new URL(request.url))) {
-    return;
-  }
-
+  if (request.method !== 'GET' || !isInScope(new URL(request.url))) return;
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          void caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.put(request, copy));
+          if (response.ok) {
+            const copy = response.clone();
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy));
+          }
           return response;
         })
-        .catch(async () => {
-          const cached = await caches.match(request);
-          return cached ?? caches.match(new URL('./', self.registration.scope));
-        }),
+        .catch(
+          async () =>
+            (await caches.match(request)) ??
+            caches.match(new URL('./', self.registration.scope)),
+        ),
     );
     return;
   }
-
   event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          void caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.put(request, copy));
-        }
-        return response;
-      });
-    }),
+    caches.match(request).then(
+      (cached) =>
+        cached ??
+        fetch(request).then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy));
+          }
+          return response;
+        }),
+    ),
   );
 });

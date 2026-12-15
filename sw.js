@@ -1,4 +1,4 @@
-const CACHE_NAME = 'workstack-shell-1.7.0';
+const CACHE_NAME = 'workstack-shell-1.8.0';
 
 function isInScope(url) {
   const scope = new URL(self.registration.scope);

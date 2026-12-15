@@ -1,4 +1,4 @@
-const CACHE_NAME = 'workstack-shell-1.10.0';
+const CACHE_NAME = 'workstack-shell-1.11.0';
 
 function isInScope(url) {
   const scope = new URL(self.registration.scope);
@@ -13,7 +13,7 @@ function notificationDestination(value) {
     if (
       !isInScope(url) ||
       url.pathname !== scope.pathname ||
-      !/^#\/(?:financial-settings|expenses|savings|loans|goals|notifications|processes|notification-center)(?:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.test(
+      !/^#\/(?:financial-settings|expenses|savings|loans|goals|notifications|processes|notification-center|amor)(?:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.test(
         url.hash,
       )
     ) {
@@ -96,6 +96,56 @@ self.addEventListener('push', (event) => {
       notificationId: payload.notificationId,
     },
   };
+  if (payload.kind === 'amor') {
+    const notificationId =
+      typeof payload.notificationId === 'string' &&
+      /^[0-9a-f-]{36}$/i.test(payload.notificationId)
+        ? payload.notificationId
+        : null;
+    event.waitUntil(
+      (async () => {
+        const openClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        const visibleAmorClient = openClients.find((client) => {
+          if (client.visibilityState !== 'visible') return false;
+          try {
+            const url = new URL(client.url);
+            return isInScope(url) && url.hash === '#/amor';
+          } catch {
+            return false;
+          }
+        });
+        if (visibleAmorClient) {
+          if (notificationId) {
+            visibleAmorClient.postMessage({
+              type: 'workstack-amor-notification',
+              notificationId,
+            });
+          }
+          return;
+        }
+        await self.registration.showNotification('Workstack', {
+          body: 'Tienes una alerta. Abre Workstack para consultar los detalles.',
+          icon: new URL(
+            './workstack-icon-192.png',
+            self.registration.scope,
+          ).toString(),
+          badge: new URL(
+            './workstack-icon.svg',
+            self.registration.scope,
+          ).toString(),
+          tag: notificationId ? `amor:${notificationId}` : 'amor-alert',
+          data: {
+            url: notificationDestination('#/amor'),
+            notificationId,
+          },
+        });
+      })(),
+    );
+    return;
+  }
   if (typeof payload.notificationId === 'string')
     options.tag = payload.notificationId;
   event.waitUntil(
@@ -113,6 +163,21 @@ self.addEventListener('push', (event) => {
         }
       }
     })(),
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type !== 'revoke-amor-notifications') return;
+  event.waitUntil(
+    self.registration.getNotifications().then((notifications) => {
+      for (const notification of notifications) {
+        if (
+          notification.tag.startsWith('amor:') ||
+          notification.tag === 'amor-alert'
+        )
+          notification.close();
+      }
+    }),
   );
 });
 
@@ -149,6 +214,13 @@ self.addEventListener('notificationclick', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET' || !isInScope(new URL(request.url))) return;
+  if (
+    new URL(request.url).pathname.includes(
+      '/storage/v1/object/authenticated/amor-private/',
+    )
+  ) {
+    return;
+  }
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
